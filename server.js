@@ -125,31 +125,72 @@ async function verifyLegitimateBot(ua, ip) {
   }
 
   let isLegit = false;
+  let expectedDomains = [];
 
   try {
     if (/googlebot/i.test(ua)) {
-      const response = await fetch(`https://dns.google/resolve?name=${ip.split('.').reverse().join('.')}.in-addr.arpa&type=PTR`, {
-        timeout: 2000
-      });
-      const data = await response.json();
-      if (data.Answer) {
-        const ptr = data.Answer.find(a => a.type === 12)?.data;
-        isLegit = ptr && (ptr.includes('.googlebot.com.') || ptr.includes('.google.com.'));
-      }
+      expectedDomains = ['.googlebot.com.', '.google.com.'];
     } else if (/bingbot/i.test(ua)) {
-      const response = await fetch(`https://dns.google/resolve?name=${ip.split('.').reverse().join('.')}.in-addr.arpa&type=PTR`, {
-        timeout: 2000
-      });
-      const data = await response.json();
-      if (data.Answer) {
-        const ptr = data.Answer.find(a => a.type === 12)?.data;
-        isLegit = ptr && ptr.includes('.search.msn.com.');
-      }
+      expectedDomains = ['.search.msn.com.'];
+    } else if (/duckduckbot/i.test(ua)) {
+      expectedDomains = ['.duckduckgo.com.'];
+    } else if (/slurp/i.test(ua)) {
+      expectedDomains = ['.crawl.yahoo.net.'];
+    } else if (/baiduspider/i.test(ua)) {
+      expectedDomains = ['.crawl.baidu.com.', '.crawl.baidu.jp.'];
+    } else if (/yandexbot/i.test(ua)) {
+      expectedDomains = ['.yandex.com.', '.yandex.ru.', '.yandex.net.'];
+    } else if (/facebookexternalhit/i.test(ua)) {
+      expectedDomains = ['.facebook.com.', '.fbsv.net.'];
+    } else if (/twitterbot/i.test(ua)) {
+      expectedDomains = ['.twitter.com.'];
+    } else if (/discordbot/i.test(ua)) {
+      expectedDomains = ['.discord.com.'];
+    } else if (/telegrambot/i.test(ua)) {
+      expectedDomains = ['.telegram.org.'];
+    } else if (/whatsapp/i.test(ua)) {
+      expectedDomains = ['.facebook.com.', '.whatsapp.net.'];
+    } else if (/linkedinbot/i.test(ua)) {
+      expectedDomains = ['.linkedin.com.'];
+    } else if (/slackbot/i.test(ua)) {
+      expectedDomains = ['.slack.com.'];
+    } else if (/archive\.org_bot|ia_archiver/i.test(ua)) {
+      expectedDomains = ['.archive.org.'];
+    } else if (/semrushbot/i.test(ua)) {
+      expectedDomains = ['.semrush.com.'];
+    } else if (/ahrefsbot/i.test(ua)) {
+      expectedDomains = ['.ahrefs.com.'];
+    } else if (/mj12bot/i.test(ua)) {
+      expectedDomains = ['.mj12bot.com.'];
+    } else if (/dotbot/i.test(ua)) {
+      expectedDomains = ['.opensiteexplorer.org.', '.moz.com.'];
     } else {
-      isLegit = true;
+      isLegit = false;
+      botVerificationCache.set(cacheKey, { isLegit, timestamp: Date.now() });
+      return isLegit;
     }
+
+    const response = await fetch(
+      `https://dns.google/resolve?name=${ip.split('.').reverse().join('.')}.in-addr.arpa&type=PTR`,
+      { timeout: 2000 }
+    );
+    
+    const data = await response.json();
+    
+    if (data.Answer) {
+      const ptr = data.Answer.find(a => a.type === 12)?.data;
+      if (ptr) {
+        isLegit = expectedDomains.some(domain => ptr.includes(domain));
+      }
+    }
+
+    if (!isLegit) {
+      console.log(`[SECURITY] Fake bot detected: UA="${ua.substring(0, 50)}" IP=${ip} PTR=${data.Answer?.[0]?.data || 'none'}`);
+    }
+
   } catch (err) {
     isLegit = false;
+    console.log(`[SECURITY] Bot verification failed for IP=${ip}: ${err.message}`);
   }
 
   botVerificationCache.set(cacheKey, {
@@ -364,10 +405,12 @@ const gateMiddleware = async (req, res, next) => {
     return res.status(403).send('Forbidden');
   }
 
-  if (isClaimingBot) {
+  if (isBrowser && isClaimingBot) {
     const isVerified = await verifyLegitimateBot(ua, ip);
-    if (isVerified) {
-      return next();
+    if (!isVerified) {
+      shield.incrementBlocked(ip, 'fake_bot');
+    } else {
+      return next(); 
     }
   }
 
@@ -417,7 +460,7 @@ else document.body.innerHTML='<p>Verification failed. Please refresh.</p>';
   }
 
   shield.incrementBlocked(ip, 'no_token');
-  next();
+  return res.status(403).send('Forbidden');
 };
 
 const authRoutes = ['/api/signin', '/api/signup', '/api/bot-challenge', '/api/bot-verify'];
