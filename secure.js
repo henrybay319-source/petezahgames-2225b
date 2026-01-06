@@ -27,6 +27,7 @@ class DDoSShield {
     this.blockTypes = new Map();
     this.challengeHits = new Map();
     this.ipRequests = new Map();
+    this.recentBlocks = [];
 
     this.cleanupInterval = setInterval(() => this.cleanupOldEntries(), 30000);
   }
@@ -74,6 +75,9 @@ class DDoSShield {
 
     this.blockTypes.set(type, (this.blockTypes.get(type) || 0) + 1);
 
+    this.recentBlocks.push(now);
+    this.recentBlocks = this.recentBlocks.filter(t => now - t < 60000);
+
     this.checkAttackConditions(ip);
 
     if (this.isUnderAttack && this.attackEndTimer) {
@@ -94,6 +98,12 @@ class DDoSShield {
     if (!ipData) return 0;
     const now = Date.now();
     return ipData.blocks.filter(t => now - t < windowMs).length;
+  }
+
+  getRecentBlockRate() {
+    const now = Date.now();
+    const blocksInLastMinute = this.recentBlocks.filter(t => now - t < 60000).length;
+    return blocksInLastMinute;
   }
 
   getTotalBlocks(ip) {
@@ -240,6 +250,8 @@ class DDoSShield {
         this.ipRequests.delete(ip);
       }
     }
+
+    this.recentBlocks = this.recentBlocks.filter(t => now - t < 60000);
   }
 
   trackRequest(ip) {
