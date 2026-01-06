@@ -69,15 +69,105 @@ if (!process.env.TOKEN_SECRET) {
 }
 const TOKEN_SECRET = process.env.TOKEN_SECRET;
 const TOKEN_VALIDITY = 3600000;
-const POW_DIFFICULTY = 18;
+const BASE_POW_DIFFICULTY = 16;
+const MAX_POW_DIFFICULTY = 22;
 
 const systemState = {
   cpuHigh: false,
   activeConnections: 0,
   totalWS: 0,
   totalRequests: 0,
-  lastCheck: Date.now()
+  lastCheck: Date.now(),
+  currentPowDifficulty: BASE_POW_DIFFICULTY,
+  recentBlockRate: 0,
+  lastDifficultyAdjust: Date.now()
 };
+
+const botVerificationCache = new Map();
+const VERIFICATION_CACHE_TTL = 3600000;
+
+function adjustPowDifficulty() {
+  const now = Date.now();
+  if (now - systemState.lastDifficultyAdjust < 5000) return;
+  
+  systemState.lastDifficultyAdjust = now;
+  
+  const blockRate = shield.getRecentBlockRate();
+  const cpuUsage = shield.getCpuUsage();
+  const { uniqueIps } = shield.getChallengeSpike();
+  
+  let targetDifficulty = BASE_POW_DIFFICULTY;
+  
+  if (shield.isUnderAttack || blockRate > 100 || uniqueIps > 150) {
+    targetDifficulty = MAX_POW_DIFFICULTY;
+  } else if (blockRate > 50 || cpuUsage > 70 || uniqueIps > 80) {
+    targetDifficulty = 20;
+  } else if (blockRate > 20 || cpuUsage > 50 || uniqueIps > 40) {
+    targetDifficulty = 18;
+  }
+  
+  if (targetDifficulty > systemState.currentPowDifficulty) {
+    systemState.currentPowDifficulty = Math.min(targetDifficulty, MAX_POW_DIFFICULTY);
+  } else if (targetDifficulty < systemState.currentPowDifficulty) {
+    systemState.currentPowDifficulty = Math.max(
+      systemState.currentPowDifficulty - 1,
+      BASE_POW_DIFFICULTY
+    );
+  }
+}
+
+async function verifyLegitimateBot(ua, ip) {
+  const cacheKey = `${ip}:${ua}`;
+  const cached = botVerificationCache.get(cacheKey);
+  
+  if (cached && Date.now() - cached.timestamp < VERIFICATION_CACHE_TTL) {
+    return cached.isLegit;
+  }
+
+  let isLegit = false;
+
+  try {
+    if (/googlebot/i.test(ua)) {
+      const response = await fetch(`https://dns.google/resolve?name=${ip.split('.').reverse().join('.')}.in-addr.arpa&type=PTR`, {
+        timeout: 2000
+      });
+      const data = await response.json();
+      if (data.Answer) {
+        const ptr = data.Answer.find(a => a.type === 12)?.data;
+        isLegit = ptr && (ptr.includes('.googlebot.com.') || ptr.includes('.google.com.'));
+      }
+    } else if (/bingbot/i.test(ua)) {
+      const response = await fetch(`https://dns.google/resolve?name=${ip.split('.').reverse().join('.')}.in-addr.arpa&type=PTR`, {
+        timeout: 2000
+      });
+      const data = await response.json();
+      if (data.Answer) {
+        const ptr = data.Answer.find(a => a.type === 12)?.data;
+        isLegit = ptr && ptr.includes('.search.msn.com.');
+      }
+    } else {
+      isLegit = true;
+    }
+  } catch (err) {
+    isLegit = false;
+  }
+
+  botVerificationCache.set(cacheKey, {
+    isLegit,
+    timestamp: Date.now()
+  });
+
+  return isLegit;
+}
+
+setInterval(() => {
+  const now = Date.now();
+  for (const [key, value] of botVerificationCache.entries()) {
+    if (now - value.timestamp > VERIFICATION_CACHE_TTL) {
+      botVerificationCache.delete(key);
+    }
+  }
+}, 300000);
 
 function createToken(features = { http: true, ws: true }) {
   const now = Date.now();
@@ -135,6 +225,8 @@ function checkSystemPressure() {
   systemState.cpuHigh = load > 5000 || systemState.activeConnections > 25000;
   systemState.totalRequests = 0;
 
+  adjustPowDifficulty();
+
   return systemState.cpuHigh;
 }
 
@@ -182,7 +274,8 @@ app.use('/epoxy/', express.static(epoxyPath));
 
 app.get('/api/bot-challenge', rateLimit({ windowMs: 60000, max: 10 }), (req, res) => {
   const challenge = randomBytes(16).toString('hex');
-  const difficulty = POW_DIFFICULTY;
+  const difficulty = systemState.currentPowDifficulty;
+  shield.trackChallengeHit(toIPv4(req.socket.remoteAddress));
   res.json({ challenge, difficulty });
 });
 
@@ -199,9 +292,10 @@ app.post('/api/bot-verify', express.json(), (req, res) => {
 
   const hash = createHmac('sha256', challenge).update(nonce).digest('hex');
   const leadingZeros = hash.match(/^0+/)?.[0].length || 0;
-  const timingValid = timing > 10 && timing < 30000;
+  const requiredZeros = Math.floor(systemState.currentPowDifficulty / 4);
+  const timingValid = timing > 10 && timing < 60000;
 
-  if (leadingZeros >= Math.floor(POW_DIFFICULTY / 4) && timingValid) {
+  if (leadingZeros >= requiredZeros && timingValid) {
     const ip = toIPv4(req.socket.remoteAddress);
     const fingerprint = createHmac('sha256', TOKEN_SECRET)
       .update(ip + (req.headers['user-agent'] || ''))
@@ -218,20 +312,21 @@ app.post('/api/bot-verify', express.json(), (req, res) => {
     return res.json({ success: true, token });
   }
 
+  shield.incrementBlocked(toIPv4(req.socket.remoteAddress), 'pow_fail');
   res.status(403).json({ error: 'Verification failed' });
 });
 
-const gateMiddleware = (req, res, next) => {
+const gateMiddleware = async (req, res, next) => {
   systemState.totalRequests++;
 
   const ua = req.headers['user-agent'] || '';
+  const ip = toIPv4(req.socket.remoteAddress);
   const isBrowser = /Mozilla|Chrome|Safari|Firefox|Edge/i.test(ua);
 
-  // Whitelist legitimate bots
   const goodBots = [
     /googlebot/i,
     /bingbot/i,
-    /slurp/i, // Yahoo
+    /slurp/i,
     /duckduckbot/i,
     /baiduspider/i,
     /yandexbot/i,
@@ -243,21 +338,37 @@ const gateMiddleware = (req, res, next) => {
     /linkedinbot/i,
     /slackbot/i,
     /archive\.org_bot/i,
-    /ia_archiver/i, 
+    /ia_archiver/i,
     /semrushbot/i,
     /ahrefsbot/i,
-    /mj12bot/i, 
+    /mj12bot/i,
     /dotbot/i
   ];
 
-  const isGoodBot = goodBots.some((pattern) => pattern.test(ua));
+  const botMatch = goodBots.find(pattern => pattern.test(ua));
+  const isClaimingBot = !!botMatch;
 
-  if (!isBrowser && !isGoodBot && req.path !== '/api/bot-challenge' && req.path !== '/api/bot-verify') {
+  if (!isBrowser && isClaimingBot && req.path !== '/api/bot-challenge' && req.path !== '/api/bot-verify') {
+    const isVerified = await verifyLegitimateBot(ua, ip);
+    
+    if (!isVerified) {
+      shield.incrementBlocked(ip, 'fake_bot');
+      return res.status(403).send('Forbidden');
+    }
+    
+    return next();
+  }
+
+  if (!isBrowser && !isClaimingBot && req.path !== '/api/bot-challenge' && req.path !== '/api/bot-verify') {
+    shield.incrementBlocked(ip, 'no_ua');
     return res.status(403).send('Forbidden');
   }
 
-  if (isGoodBot) {
-    return next();
+  if (isClaimingBot) {
+    const isVerified = await verifyLegitimateBot(ua, ip);
+    if (isVerified) {
+      return next();
+    }
   }
 
   const token = extractToken(req);
@@ -268,6 +379,7 @@ const gateMiddleware = (req, res, next) => {
   }
 
   if (checkSystemPressure()) {
+    shield.incrementBlocked(ip, 'pressure');
     return res.status(503).send('Service temporarily unavailable');
   }
 
@@ -292,17 +404,19 @@ hash=Array.from(new Uint8Array(hashBuf)).map(b=>b.toString(16).padStart(2,'0')).
 const zeros=hash.match(/^0+/)?.[0].length||0;
 if(zeros>=Math.floor(difficulty/4))break;
 nonce++;
-if(nonce>1000000)break;
+if(nonce>2000000)break;
 }
 const timing=performance.now()-start;
 const v=await fetch('/api/bot-verify',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({challenge,nonce,timing})});
 if(v.ok)location.reload();
+else document.body.innerHTML='<p>Verification failed. Please refresh.</p>';
 })();
 </script>
 </body>
 </html>`);
   }
 
+  shield.incrementBlocked(ip, 'no_token');
   next();
 };
 
@@ -465,11 +579,7 @@ app.get('/api/verify-email', (req, res) => {
     if (!user) return res.status(400).send('<html><body><h1>Invalid or expired verification link</h1></body></html>');
     const now = Date.now();
     db.prepare('UPDATE users SET email_verified = 1, verification_token = NULL, updated_at = ? WHERE id = ?').run(now, user.id);
-    res
-      .status(200)
-      .send(
-        '<html><body style="background:#0a1d37;color:#fff;font-family:Arial;text-align:center;padding:50px;"><h1>Email verified successfully!</h1><p>You can now log in to your account.</p><a href="/pages/settings/p.html" style="color:#3b82f6;">Go to Login</a></body></html>'
-      );
+    res.status(200).send('<html><body style="background:#0a1d37;color:#fff;font-family:Arial;text-align:center;padding:50px;"><h1>Email verified successfully!</h1><p>You can now log in to your account.</p><a href="/pages/settings/p.html" style="color:#3b82f6;">Go to Login</a></body></html>');
   } catch (error) {
     console.error('Verification error:', error);
     res.status(500).send('<html><body><h1>Verification failed</h1></body></html>');
@@ -508,13 +618,7 @@ app.post('/api/update-profile', (req, res) => {
   try {
     const { username, bio, age, school, favgame, mood } = req.body;
     const now = Date.now();
-    db.prepare('UPDATE users SET username = ?, bio = ?, age = ?, school = ? WHERE id = ?').run(
-      username || null,
-      bio || null,
-      age || null,
-      school || null,
-      req.session.user.id
-    );
+    db.prepare('UPDATE users SET username = ?, bio = ?, age = ?, school = ? WHERE id = ?').run(username || null, bio || null, age || null, school || null, req.session.user.id);
     req.session.user.username = username;
     req.session.user.bio = bio;
     res.status(200).json({ message: 'Profile updated' });
@@ -548,9 +652,7 @@ app.delete('/api/delete-account', (req, res) => {
 
 app.get('/api/changelog', (req, res) => {
   try {
-    const changelogs = db
-      .prepare(`SELECT c.*, u.username as author_name FROM changelog c LEFT JOIN users u ON c.author_id = u.id ORDER BY c.created_at DESC LIMIT 50`)
-      .all();
+    const changelogs = db.prepare(`SELECT c.*, u.username as author_name FROM changelog c LEFT JOIN users u ON c.author_id = u.id ORDER BY c.created_at DESC LIMIT 50`).all();
     res.status(200).json({ changelogs });
   } catch (error) {
     console.error('Changelog error:', error);
@@ -560,21 +662,15 @@ app.get('/api/changelog', (req, res) => {
 
 app.get('/api/feedback', (req, res) => {
   try {
-    const isAdmin = req.session.user
-      ? (() => {
-          try {
-            const user = db.prepare('SELECT is_admin, email FROM users WHERE id = ?').get(req.session.user.id);
-            return user && ((user.is_admin === 1 && user.email === process.env.ADMIN_EMAIL) || user.is_admin === 2 || user.is_admin === 3);
-          } catch {
-            return false;
-          }
-        })()
-      : false;
-    const feedback = db
-      .prepare(
-        `SELECT f.*, u.username${isAdmin ? ', u.email' : ''} FROM feedback f LEFT JOIN users u ON f.user_id = u.id ORDER BY f.created_at DESC LIMIT 100`
-      )
-      .all();
+    const isAdmin = req.session.user ? (() => {
+      try {
+        const user = db.prepare('SELECT is_admin, email FROM users WHERE id = ?').get(req.session.user.id);
+        return user && ((user.is_admin === 1 && user.email === process.env.ADMIN_EMAIL) || user.is_admin === 2 || user.is_admin === 3);
+      } catch {
+        return false;
+      }
+    })() : false;
+    const feedback = db.prepare(`SELECT f.*, u.username${isAdmin ? ', u.email' : ''} FROM feedback f LEFT JOIN users u ON f.user_id = u.id ORDER BY f.created_at DESC LIMIT 100`).all();
     const sanitizedFeedback = feedback.map((f) => {
       const safe = { id: f.id, content: f.content, created_at: f.created_at, username: f.username || 'Anonymous' };
       if (isAdmin && f.email) safe.email = f.email;
@@ -596,13 +692,7 @@ app.post('/api/changelog', (req, res) => {
     if (!title || !content) return res.status(400).json({ error: 'Title and content are required' });
     const id = randomUUID();
     const now = Date.now();
-    db.prepare('INSERT INTO changelog (id, title, content, author_id, created_at) VALUES (?, ?, ?, ?, ?)').run(
-      id,
-      title,
-      content,
-      req.session.user.id,
-      now
-    );
+    db.prepare('INSERT INTO changelog (id, title, content, author_id, created_at) VALUES (?, ?, ?, ?, ?)').run(id, title, content, req.session.user.id, now);
     res.status(201).json({ message: 'Changelog created', id });
   } catch (error) {
     console.error('Changelog create error:', error);
@@ -630,9 +720,7 @@ app.get('/api/admin/feedback', (req, res) => {
   try {
     const user = db.prepare('SELECT is_admin FROM users WHERE id = ?').get(req.session.user.id);
     if (!user || !user.is_admin) return res.status(403).json({ error: 'Admin access required' });
-    const feedback = db
-      .prepare(`SELECT f.*, u.email, u.username FROM feedback f LEFT JOIN users u ON f.user_id = u.id ORDER BY f.created_at DESC LIMIT 100`)
-      .all();
+    const feedback = db.prepare(`SELECT f.*, u.email, u.username FROM feedback f LEFT JOIN users u ON f.user_id = u.id ORDER BY f.created_at DESC LIMIT 100`).all();
     res.status(200).json({ feedback });
   } catch (error) {
     console.error('Admin feedback error:', error);
@@ -659,11 +747,8 @@ app.get('/api/admin/users', (req, res) => {
   if (!req.session.user) return res.status(401).json({ error: 'Unauthorized' });
   try {
     const user = db.prepare('SELECT is_admin, email FROM users WHERE id = ?').get(req.session.user.id);
-    if (!user || !((user.is_admin === 1 && user.email === process.env.ADMIN_EMAIL) || user.is_admin === 2 || user.is_admin === 3))
-      return res.status(403).json({ error: 'Admin access required' });
-    const users = db
-      .prepare(`SELECT id, email, username, created_at, is_admin, avatar_url, bio, school, age, ip FROM users ORDER BY created_at DESC LIMIT 10000`)
-      .all();
+    if (!user || !((user.is_admin === 1 && user.email === process.env.ADMIN_EMAIL) || user.is_admin === 2 || user.is_admin === 3)) return res.status(403).json({ error: 'Admin access required' });
+    const users = db.prepare(`SELECT id, email, username, created_at, is_admin, avatar_url, bio, school, age, ip FROM users ORDER BY created_at DESC LIMIT 10000`).all();
     const usersWithExtras = users.map((u) => {
       let ip = 'N/A';
       if (user.is_admin === 1 && user.email === process.env.ADMIN_EMAIL) ip = u.ip || 'N/A';
@@ -727,6 +812,7 @@ server.on('upgrade', (req, socket, head) => {
 
   if (systemState.totalWS >= MAX_TOTAL_WS || current >= MAX_WS_PER_IP) {
     shield.trackWS(ip, 1);
+    shield.incrementBlocked(ip, 'ws_limit');
     return socket.destroy();
   }
 
@@ -738,6 +824,7 @@ server.on('upgrade', (req, socket, head) => {
 
   if (isWisp && !tokenData?.features?.ws) {
     if (checkSystemPressure()) {
+      shield.incrementBlocked(ip, 'ws_pressure');
       return socket.destroy();
     }
   }
